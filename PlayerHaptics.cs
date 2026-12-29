@@ -25,6 +25,7 @@ namespace Crossings_bhaptics
         public static void Update()
         {
             if (!Guard("FindLocalPlayer", FindLocalPlayer) || !hasPlayer) return;
+            Guard("DetectLoadedGame", DetectLoadedGame);
             // these two first, to find out where damage came from
             Guard("UpdateNewThings", UpdateNewThings);
             Guard("UpdateStatusEffects", UpdateStatusEffects);
@@ -100,6 +101,7 @@ namespace Crossings_bhaptics
         private static float searchingSince = -1f;
         private static float nextReport = 20f;      // seconds without a player until that is written to the log
         private static float nextPartsSearch = 0f;
+        private static string source = "";
 
         // Position in the array, -1 = not found
         private static readonly int[] grabber = { -1, -1 };
@@ -138,6 +140,11 @@ namespace Crossings_bhaptics
                 playerSince = Now;
                 nextPartsSearch = 0f;
                 Log("Found the local player: " + Game.Describe());
+            }
+            if (Game.Source != source && Cooldown("source", 5f))
+            {
+                source = Game.Source;
+                Log("Reading the world from: " + Game.Describe());
             }
             FindParts();
         }
@@ -190,10 +197,25 @@ namespace Crossings_bhaptics
 
         #endregion
 
+        // Continuing a run: the game first creates a fresh player, and a moment later moves him into the saved level
+        // and restores health, upgrades and equipment. Take that over silently, like a new player.
+        private static void DetectLoadedGame()
+        {
+            if (firstFrame || health <= 0 || Me.hp <= 0) return; // respawning has its own effect
+            float distance = (V(Me.position) - position).magnitude;
+            if (distance < 5f) return;
+            if (Now - playerSince > 10f && Me.level == level && SpellUpgrades() == spellUpgrades) return; // just a teleport
+            Log($"Loaded a saved game: moved {distance:0} m, level {level} -> {Me.level}, health {health} -> {Me.hp}, mana {mana:0.0} -> {Me.mana:0.0}");
+            slotContent.Clear();
+            firstFrame = true;
+        }
+
         #region Health and damage
 
         private static int health = 0;
         private static int maxHealth = 0;
+        private const int OneHeart = 10;
+        private static float revivedTime = -10f;
 
         private static void UpdateHealth()
         {
@@ -217,6 +239,7 @@ namespace Crossings_bhaptics
                 else if (now > 0 && before <= 0)
                 {
                     Log($"Alive again (health {before} -> {now})");
+                    revivedTime = Now;
                     Suit.PlaybackHaptics("Revived");
                 }
                 else if (now < before && now > 0) Damaged(before, now);
@@ -227,26 +250,74 @@ namespace Crossings_bhaptics
                 }
             }
 
-            if (health > 0 && health < 0.3f * maxHealth) Suit.StartHeartBeat();
+            // Also with few hearts in total, the last one is always low
+            bool low = health < 0.3f * maxHealth || (health <= OneHeart && health < maxHealth);
+            if (health > 0 && low) Suit.StartHeartBeat();
             else Suit.StopHeartBeat();
+        }
+
+        // The last time the game took health from the player, see bhaptics_ChangeHealth. That only runs on the
+        // machine that simulates the world, so not for the guest in co-op.
+        private static float hitTime = -10f;
+        private static StatusEffect.Type hitType;
+        private static bool hitWhileAffected = false;   // had that status effect already before
+        private static bool hitHasAttacker = false;
+        private static bool hitHasDirection = false;
+        private static Vector3 hitDirection = Vector3.zero;
+        private static string hitSource = "";
+
+        public static void HealthTaken(GenerationalIndex player, GenerationalIndex attacker, StatusEffect.Type type)
+        {
+            if (!hasPlayer || !Things.Same(player, playerGI)) return;
+            hitTime = Now;
+            hitType = type;
+            hitWhileAffected = (statusMask & Bit(type)) != 0;
+            hitHasAttacker = Things.Exists(attacker);
+            hitHasDirection = hitHasAttacker && IsNpc(Things.Get(attacker)->type);
+            hitSource = hitHasAttacker ? Things.Get(attacker)->type.ToString() : "nobody";
+            // All of these start with an NpcComponent, see IsNpc()
+            if (hitHasDirection) hitDirection = V(Things.Get(attacker)->tallDwarf.npcComponent.position) - V(Me.headTransform.pos);
         }
 
         private static void Damaged(int before, int now)
         {
-            bool found = FindAttacker(out Vector3 direction, out string source, out bool certain);
-            bool fire = (statusMask & Bit(StatusEffect.Type.Fire)) != 0;
-            bool poison = (statusMask & Bit(StatusEffect.Type.Poison)) != 0;
-            string info = $"Damage: health {before} -> {now} of {maxHealth}, status effects {StatusNames(statusMask)}, ";
-
-            // Fire and poison take health bit by bit. An enemy standing nearby has nothing to do with that.
-            if ((fire || poison) && !certain)
+            bool found, fire, poison;
+            Vector3 direction;
+            string source;
+            if (Now - hitTime < 0.5f)
             {
-                Log(info + $"from {(fire ? "fire" : "poison")}" + (found ? $" (not from {source})" : ""));
+                // The game told us who it was. Fire and poison take health bit by bit, that has no direction.
+                bool overTime = !hitHasAttacker || hitWhileAffected;
+                fire = hitType == StatusEffect.Type.Fire && overTime;
+                poison = hitType == StatusEffect.Type.Poison && overTime;
+                found = hitHasDirection;
+                direction = hitDirection;
+                source = hitSource;
+                // Something else than an enemy, like a trap
+                if (!found && hitHasAttacker && !fire && !poison && FindAttacker(out direction, out string guess, out _))
+                {
+                    found = true;
+                    source += ", probably " + guess;
+                }
+                hitTime = -10f;
+            }
+            else
+            {
+                found = FindAttacker(out direction, out source, out bool certain);
+                // An enemy standing nearby has nothing to do with fire and poison
+                fire = (statusMask & Bit(StatusEffect.Type.Fire)) != 0 && !certain;
+                poison = (statusMask & Bit(StatusEffect.Type.Poison)) != 0 && !certain;
+                source = "probably " + source;
+            }
+
+            string info = $"Damage: health {before} -> {now} of {maxHealth}, status effects {StatusNames(statusMask)}, ";
+            if (fire || poison)
+            {
+                Log(info + $"from {(fire ? "fire" : "poison")}");
                 Suit.PlaybackHaptics(fire ? "Burning" : "Poisoned");
-                return;
             }
             // Always only one of the two events
-            if (found)
+            else if (found)
             {
                 float angle = AngleOf(direction);
                 Log(info + $"angle {angle:0}, from {source}");
@@ -254,7 +325,7 @@ namespace Crossings_bhaptics
             }
             else
             {
-                Log(info + "no attacker found");
+                Log(info + $"no direction, from {source}");
                 Suit.PlaybackHaptics("Damage");
             }
         }
@@ -289,7 +360,7 @@ namespace Crossings_bhaptics
             return (point - new Vector3(head.x, y, head.z)).magnitude;
         }
 
-        // The state only tells that health was lost, not why. So look for what is most likely hitting the player right now:
+        // Without HealthTaken(), the state only tells that health was lost, not why. So look for what is most likely hitting the player right now:
         // the enemy whose weapon is closest to the body, or a projectile.
         private static bool FindAttacker(out Vector3 direction, out string source, out bool certain)
         {
@@ -408,7 +479,6 @@ namespace Crossings_bhaptics
 
         #region Movement
 
-        private static int dashState = 0;
         private static bool grounded = true;
         private static float airborneSince = 0f;
         private static float fallSpeed = 0f;
@@ -417,14 +487,6 @@ namespace Crossings_bhaptics
         private static void UpdateMovement()
         {
             ref PlayerThing me = ref Me;
-
-            int dash = Game.DashState();
-            if (dash != dashState && !firstFrame)
-            {
-                Log($"Dash state {dashState} -> {dash} (speed {Flat(V(me.velocity)).magnitude:0.0} m/s)");
-                if (dash != 0 && dashState == 0) Dash();
-            }
-            dashState = dash;
 
             // Teleports and level changes are not a fall
             Vector3 newPosition = V(me.position);
@@ -451,11 +513,6 @@ namespace Crossings_bhaptics
             grounded = onGround;
         }
 
-        private static void Dash()
-        {
-            if (Cooldown("dash", 0.3f)) Suit.PlaybackHaptics("Dash");
-        }
-
         #endregion
 
         #region Upgrades
@@ -464,10 +521,12 @@ namespace Crossings_bhaptics
         private static int spellUpgrades = 0;
         private static bool sequenceParried = false;
 
+        private static int SpellUpgrades() => (int)Me.pushUpgradeType | ((int)Me.liftUpgradeType << 8) | ((int)Me.squishUpgradeType << 16);
+
         private static void UpdateUpgrades()
         {
             ref PlayerThing me = ref Me;
-            int upgrades = (int)me.pushUpgradeType | ((int)me.liftUpgradeType << 8) | ((int)me.squishUpgradeType << 16);
+            int upgrades = SpellUpgrades();
             if (upgrades != spellUpgrades && !firstFrame)
             {
                 Log($"Spells: {me.pushUpgradeType}, {me.liftUpgradeType}, {me.squishUpgradeType}");
@@ -498,7 +557,7 @@ namespace Crossings_bhaptics
         #region Inventory
 
         private static readonly Dictionary<int, GenerationalIndex> slotContent = new Dictionary<int, GenerationalIndex>();
-        private static GenerationalIndex takenFromSlot;
+        private static InventorySlot.InventorySlotType takenType;
         private static float takenTime = -10f;
 
         private static void UpdateInventory()
@@ -514,23 +573,54 @@ namespace Crossings_bhaptics
 
                 bool added = Things.Exists(content);
                 if (!added && !Things.Exists(before)) continue;
-                if (!added) { takenFromSlot = before; takenTime = Now; }
-                string location = SlotLocation(ref slot);
-                Log($"{(added ? Things.Get(content)->type + " into" : "Item taken from")} slot {slot.inventorySlotType} ({location})");
-                // Not for the equipment that is put into the slots on start
-                if (Now - playerSince > 2f && Me.hp > 0 && Cooldown("holster" + location, 0.2f)) Suit.PlaybackHaptics("Holster" + location);
+                if (!added) { takenType = slot.inventorySlotType; takenTime = Now; }
+                Log($"{(added ? Things.Get(content)->type + " into" : "Item taken from")} slot {slot.inventorySlotType}");
+
+                // The weapon slot is not a place on the body: weapons appear in the hand, see Grabbed().
+                // The game also fills and empties the slots itself (start, death), so only with a hand involved.
+                if (slot.inventorySlotType == InventorySlot.InventorySlotType.Lantern && HandHasOrHad(ThingType.Lantern))
+                    Holster(LanternKey(ref slot));
+                else if (slot.inventorySlotType == InventorySlot.InventorySlotType.Consumable && HandHasOrHad(ThingType.Consumable))
+                    Holster("Holster_Hip" + suffix[slot.localPos.x > 0f ? 1 : 0]);
             }
         }
 
-        // Where the slot is, seen from the head
-        private static string SlotLocation(ref InventorySlotThing slot)
+        // The game has a setting for the shoulder of the bow. Normally it is the left one, with the lantern on the right.
+        private static string BowKey()
         {
+            bool left = Game.IsBowOnLeftShoulder();
+            Log($"Bow is on the {(left ? "left" : "right")} shoulder");
+            return left ? "Holster_Bow" : "Holster_Bow_R";
+        }
+
+        private static string LanternKey(ref InventorySlotThing slot)
+        {
+            // Where the slot really is, seen from the head. If it is not moved along at the moment: the fixed position.
+            float side = slot.localPos.x;
             Vector3 offset = V(slot.rt.pos) - V(Me.headTransform.pos);
-            if (!Game.TryGetCameraForward(out Vector3 forward)) forward = Vector3.forward;
-            forward = Flat(forward).normalized;
-            float side = Vector3.Dot(offset, new Vector3(forward.z, 0f, -forward.x)); // positive = right
-            Log($"Slot {slot.inventorySlotType}: {side:0.00} m to the right of the head, height {offset.y:0.00} m, local position {slot.localPos.x:0.00} / {slot.localPos.y:0.00} / {slot.localPos.z:0.00}");
-            return (offset.y > -0.45f ? "_Shoulder" : "_Hip") + suffix[side > 0f ? 1 : 0];
+            if (offset.magnitude < 1f && Game.TryGetCameraForward(out Vector3 forward))
+            {
+                forward = Flat(forward).normalized;
+                side = Vector3.Dot(offset, new Vector3(forward.z, 0f, -forward.x));
+            }
+            Log($"Lantern slot is {side:0.00} m to the right (fixed position {slot.localPos.x:0.00})");
+            return side >= 0f ? "Holster_Lantern" : "Holster_Lantern_L";
+        }
+
+        private static void Holster(string key)
+        {
+            if (Me.hp > 0 && Now - playerSince > 1f && Cooldown(key, 0.2f)) Suit.PlaybackHaptics(key);
+        }
+
+        // Now, or in the frame before
+        private static bool HandHasOrHad(ThingType type)
+        {
+            for (int hand = 0; hand < 2; hand++)
+            {
+                if (hands[hand].holding && hands[hand].type == type) return true;
+                if (IsMyGrabber(grabber[hand]) && Things.Is(Things.At(grabber[hand])->grabber.heldGrabbableGI, type)) return true;
+            }
+            return false;
         }
 
         #endregion
@@ -540,11 +630,14 @@ namespace Crossings_bhaptics
         private class HandState
         {
             public GenerationalIndex item;
+            public ThingType type;
             public bool holding;
             public bool newWeapon;      // take over the timestamps of the weapon first
             public float hitTime, parryTime, blockTime, shotTime;
             public bool touching;
+            public float topSpeed, topSpeedTime;
             public int drawSteps;
+            public ConsumableThing.StateFlags consumableState;
         }
 
         private static readonly HandState[] hands = { new HandState(), new HandState() };
@@ -573,10 +666,13 @@ namespace Crossings_bhaptics
 
             if (holding != state.holding || (holding && !Things.Same(item, state.item)))
             {
-                if (state.holding) Released(hand, state.item);
+                if (state.holding) Released(hand, state);
                 state.item = item;
                 state.holding = holding;
+                state.type = holding ? Things.Get(item)->type : ThingType.None;
                 state.newWeapon = true;
+                state.topSpeed = 0f;
+                state.consumableState = 0;
                 state.touching = false;
                 state.drawSteps = 0;
                 if (holding) Grabbed(hand, item);
@@ -594,18 +690,40 @@ namespace Crossings_bhaptics
 
         private static void Grabbed(int hand, GenerationalIndex item)
         {
-            Log($"{HandName(hand)} hand grabbed {Things.Get(item)->type}");
-            // Taking something out of the inventory has its own effect
-            if (Things.Same(item, takenFromSlot) && Now - takenTime < 0.3f) return;
-            foreach (GenerationalIndex content in slotContent.Values) if (Things.Same(item, content)) return;
-            if (Now - playerSince > 1f) Suit.PlaybackHaptics("Grab" + suffix[hand]);
+            ThingType type = Things.Get(item)->type;
+            Log($"{HandName(hand)} hand grabbed {type}");
+            if (Now - playerSince < 1f) return;
+
+            HandState other = hands[1 - hand];
+            bool inOtherHand = other.holding && Things.Same(other.item, item);
+            bool fromSlot = Now - takenTime < 0.3f;
+            if (!inOtherHand)
+            {
+                // The bow has no inventory slot. It only exists while it is held, and is created when reaching over the shoulder.
+                if (type == ThingType.Bow) { Holster(BowKey()); return; }
+                if (type == ThingType.MeleeWeapon && fromSlot && takenType == InventorySlot.InventorySlotType.Weapon)
+                {
+                    Suit.PlaybackHaptics("Summon_Melee" + suffix[hand]);
+                    return;
+                }
+                // These have their effect already, see UpdateInventory()
+                if (type == ThingType.Lantern && fromSlot && takenType == InventorySlot.InventorySlotType.Lantern) return;
+                if (type == ThingType.Consumable && fromSlot && takenType == InventorySlot.InventorySlotType.Consumable) return;
+            }
+            Suit.PlaybackHaptics("Grab" + suffix[hand]);
         }
 
-        private static void Released(int hand, GenerationalIndex item)
+        private static void Released(int hand, HandState state)
         {
-            if (!Things.Exists(item) || !IsGrabbable(Things.Get(item)->type)) return;
+            GenerationalIndex item = state.item;
             HandState other = hands[1 - hand];
             if (other.holding && Things.Same(other.item, item)) return; // still in the other hand
+            if (state.type == ThingType.Bow) Holster(BowKey());
+            if (!Things.Exists(item) || !IsGrabbable(Things.Get(item)->type))
+            {
+                Log($"{HandName(hand)} hand released {state.type}, it is gone now"); // the bow, or something collected
+                return;
+            }
             GrabbableComponent* grabbable = &Things.Get(item)->lantern.grabbableComponent; // same position in memory for all grabbable types
             bool inSlot = Things.Exists(grabbable->inventorySlotGI);
             float speed = V(grabbable->velocity).magnitude;
@@ -628,6 +746,14 @@ namespace Crossings_bhaptics
             bool touching = Game.IsWeaponTouching(hand, state.item);
             bool newTouch = touching && !state.touching;
             state.touching = touching;
+
+            // The collision itself slows the weapon down, so remember the speed right before it
+            float speed = V(weapon.grabbableComponent.velocity).magnitude;
+            if (speed >= state.topSpeed || Now - state.topSpeedTime > 0.2f)
+            {
+                state.topSpeed = speed;
+                state.topSpeedTime = Now;
+            }
             if (state.newWeapon) return;
 
             string key = parried ? "Parry" : blocked ? "Blocked" : hit ? "Melee" : null;
@@ -637,13 +763,29 @@ namespace Crossings_bhaptics
                 if (Cooldown("weapon" + key + hand, 0.08f)) Suit.PlaybackHaptics(key + suffix[hand]);
                 cooldowns["touch" + hand] = Now;
             }
-            else if (newTouch)
+            else if (newTouch) Touch(hand, state, 0f, "is touching something");
+        }
+
+        // From the collision hook in Crossings_bhaptics.cs: walls, stones, trees, ... (enemies are not hit by physics)
+        public static void WeaponCollision(GenerationalIndex weapon, float speed, string with)
+        {
+            if (!hasPlayer) return;
+            for (int hand = 0; hand < 2; hand++)
             {
-                // Walls, trees, ... : the same effect as a hit, but softer
-                float speed = V(weapon.grabbableComponent.velocity).magnitude;
-                Log($"{HandName(hand)} weapon touches something at {speed:0.0} m/s");
-                if (speed > 0.5f && Cooldown("touch" + hand, 0.25f)) Suit.PlaybackHaptics("Melee" + suffix[hand], Mathf.Clamp(speed / 10f, 0.2f, 0.6f));
+                HandState state = hands[hand];
+                if (state.holding && !state.newWeapon && Things.Same(state.item, weapon)) Touch(hand, state, speed, "collided with " + with);
             }
+        }
+
+        // The same effect as for hitting an enemy, but softer. Called for the hook and for the state of the weapon,
+        // the cooldown makes sure that one contact is only played once.
+        private static void Touch(int hand, HandState state, float collisionSpeed, string what)
+        {
+            float speed = Mathf.Max(collisionSpeed, state.topSpeed);
+            bool play = speed > 0.8f && Cooldown("touch" + hand, 0.2f);
+            if (!play) return;
+            Log($"{HandName(hand)} weapon {what}: collision {collisionSpeed:0.0} m/s, weapon {state.topSpeed:0.0} m/s");
+            Suit.PlaybackHaptics("Melee" + suffix[hand], Mathf.Clamp(0.3f + speed / 8f, 0.4f, 0.9f));
         }
 
         private static void UpdateBow(int hand, HandState state)
@@ -662,19 +804,22 @@ namespace Crossings_bhaptics
                     Log($"Bow shot, bow in the {HandName(hand)} hand");
                     Suit.PlaybackHaptics("Shoot_Bow" + suffix[hand]);
                 }
-                return;
             }
+            else return;
 
-            // Increasing tension in the pulling arm
+            // Increasing tension in the pulling arm. The game doesn't count that hand as holding anything.
             float progress = Game.BowDrawProgress(state.item);
             int steps = (int)(Mathf.Clamp(progress, 0f, 1f) * 5.01f);
-            if (steps > state.drawSteps && Cooldown("draw", 0.05f)) Suit.PlaybackHaptics("Draw_Bow" + suffix[hand], 0.2f + 0.16f * steps, 1f, steps == 5);
+            if (steps > state.drawSteps && Cooldown("draw", 0.05f)) Suit.PlaybackHaptics("Draw_Bow" + suffix[1 - hand], 0.2f + 0.16f * steps, 1f, steps == 5);
+            if (steps != state.drawSteps && (steps == 0 || state.drawSteps == 0)) Log($"Bow {(steps == 0 ? "string released" : "is being drawn")}");
             state.drawSteps = steps;
         }
 
         private static void UpdateDrinking(HandState state)
         {
             var flags = Things.Get(state.item)->consumable.state;
+            if (flags != state.consumableState) Log($"Consumable {Things.Get(state.item)->consumable.type}: {state.consumableState} -> {flags}");
+            state.consumableState = flags;
             bool drinking = (flags & ConsumableThing.StateFlags.InDrinkingDistance) != 0
                 && (flags & (ConsumableThing.StateFlags.Empty | ConsumableThing.StateFlags.Broken)) == 0;
             if (drinking) KeepPlaying("Drinking");
@@ -695,6 +840,13 @@ namespace Crossings_bhaptics
             aiming = now;
             if (aiming) KeepPlaying("Magic_Beam");
             if (Me.mana < mana - 0.5f && !firstFrame) Log($"Mana {mana:0.0} -> {Me.mana:0.0}");
+            if (!firstFrame && Me.mana > mana)
+            {
+                // Potions and pickups, but not a slow regeneration
+                bool play = Me.mana > mana + 0.5f && Me.hp > 0 && Now - revivedTime > 1f && Cooldown("mana", 1f);
+                if (play || (int)Me.mana > (int)mana) Log($"Mana {mana:0.00} -> {Me.mana:0.00}" + (play ? "" : " (not played)"));
+                if (play) Suit.PlaybackHaptics("Mana");
+            }
             mana = Me.mana;
         }
 
@@ -727,8 +879,8 @@ namespace Crossings_bhaptics
         private static void NewSpell(ref MagicThing magic)
         {
             if (!Things.Same(magic.playerGI, playerGI)) return; // the other player in co-op
-            string gesture = Game.SpellGesture(magic.id);
-            Log($"Cast a spell: {gesture} (id {magic.id}, mana {Me.mana:0.0})");
+            string gesture = Game.SpellGesture(magic.id, out bool found);
+            Log($"Cast a spell: {gesture}{(found ? "" : " (not found in the lists of the game)")} (id {magic.id}, mana {Me.mana:0.0})");
             if (Cooldown("cast", 0.2f)) Suit.PlaybackHaptics("Cast_" + gesture);
         }
 
@@ -753,12 +905,6 @@ namespace Crossings_bhaptics
                     explosionTime = distance < 5f ? Now : explosionTime;
                     explosionDirection = toEffect;
                     if (Cooldown("explosion", 0.15f)) Suit.PlayBackHit("Explosion", AngleOf(toEffect), 0f, Mathf.Clamp(1.1f - distance / 12f, 0.1f, 1f));
-                    break;
-
-                case OneShotEffect.EffectType.JerkDodge:
-                    if (distance > 2.5f) return;
-                    Log($"Dodge at {distance:0.0} m");
-                    Dash();
                     break;
 
                 case OneShotEffect.EffectType.ManaDepleted:

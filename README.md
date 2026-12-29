@@ -11,9 +11,9 @@ bhaptics support for Crossings
 - Drawing and shooting the bow
 - Casting spells, with a different effect for each of the three gestures
 - Getting hit (directional), fire, poison, frost and lightning, explosions
-- Low health heartbeat, healing, death and revive
-- Grabbing, throwing, and the inventory slots on your body
-- Dashing, landing, upgrades and level-ups
+- Low health heartbeat, healing and mana, drinking potions, death and revive
+- Grabbing and throwing, summoning the melee weapon, bow and lantern on your shoulders
+- Landing, upgrades and level-ups
 
 ## Settings
 In `UserData/Crossings_bhaptics.ini` (created on the first start):

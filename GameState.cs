@@ -133,12 +133,10 @@ namespace Crossings_bhaptics
             return true;
         }
 
-        // 0 = not dashing
-        public static int DashState()
+        public static bool IsBowOnLeftShoulder()
         {
             var controller = CrossingsController.instance;
-            var sounds = IsAlive(controller) ? controller.playerSoundManager : null;
-            return IsAlive(sounds) ? sounds.playerDashState : 0;
+            return !IsAlive(controller) || controller.IsBowOnLeftShoulder();
         }
 
         // ----- Views: the game objects showing a Thing. They are taken from a pool, so check if it is still the right one. -----
@@ -186,10 +184,12 @@ namespace Crossings_bhaptics
 
         // ----- Spells: which of the three gestures a spell belongs to -----
 
-        public static string SpellGesture(int magicId)
+        public static string SpellGesture(int magicId, out bool found)
         {
+            found = true;
             if (Contains(Magic.liftUpgradeToThingTypeId, magicId)) return "Lift";
             if (Contains(Magic.squishUpgradeToThingTypeId, magicId)) return "Squish";
+            found = Contains(Magic.pushUpgradeToThingTypeId, magicId);
             return "Push";
         }
 
