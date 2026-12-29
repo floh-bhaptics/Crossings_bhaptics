@@ -1,143 +1,51 @@
-﻿using MelonLoader;
-using HarmonyLib;
+using MelonLoader;
+using MelonLoader.Utils;
 using MyBhapticsTactsuit;
-using Il2CppCrossingsSim;
-using Il2Cpp;
-using UnityEngine;
+using System;
+using System.IO;
+using System.Reflection;
 
-[assembly: MelonInfo(typeof(Crossings_bhaptics.Crossings_bhaptics), "Crossings_bhaptics", "0.0.1", "Florian Fahrenberger")]
+[assembly: MelonInfo(typeof(Crossings_bhaptics.Crossings_bhaptics), "Crossings_bhaptics", Crossings_bhaptics.Crossings_bhaptics.ModVersion, "Florian Fahrenberger")]
+[assembly: AssemblyVersion(Crossings_bhaptics.Crossings_bhaptics.ModVersion)]
+[assembly: AssemblyFileVersion(Crossings_bhaptics.Crossings_bhaptics.ModVersion)]
 [assembly: MelonGame("Neat Corporation", "Crossings")]
+
+// This mod has no Harmony patches on purpose. The game logic is not in the usual MonoBehaviours, but in static methods
+// working on an array of structs (see GameState.cs). Most of the interesting ones are inlined by the compiler (a patch is
+// never called), and the others run for all players, and only on the machine that hosts the session.
+// So PlayerHaptics looks at the local player in that array once per frame, and compares it with the frame before.
 
 namespace Crossings_bhaptics
 {
-    public class Crossings_bhaptics: MelonMod
+    public class Crossings_bhaptics : MelonMod
     {
-        public static TactsuitVR tactsuitVr = null!;
-        public static bool isRightHanded = true;
+        public const string ModVersion = "0.9.0";
+
+        public static TactsuitVR tactsuitVr;
+
+        private static MelonPreferences_Entry<bool> logEvents;
 
         public override void OnInitializeMelon()
         {
+            // Own file instead of MelonPreferences.cfg, so it is easy to find
+            var settings = MelonPreferences.CreateCategory("Crossings_bhaptics");
+            settings.SetFilePath(Path.Combine(MelonEnvironment.UserDataDirectory, "Crossings_bhaptics.ini"), true, false);
+            logEvents = settings.CreateEntry("LogHapticEvents", true, "Log haptic events", "Log every played bHaptics event and what triggered it (for debugging)");
+            settings.SaveToFile(false);
+            TactsuitVR.LogEvents = logEvents.Value;
+
+            // the startup heartbeat is played by TactsuitVR as soon as the bHaptics Player is connected
             tactsuitVr = new TactsuitVR();
-            tactsuitVr.PlaybackHaptics("HeartBeat");
         }
 
-        [HarmonyPatch(typeof(Player), "ChangeHealth")]
-        public class bhaptics_ChangeHealth
+        public override void OnUpdate()
         {
-            [HarmonyPrefix]
-            public static bool Prefix(float change)
-            {
-                change = 0f;
-                return true;
-            }
+            if (tactsuitVr != null) PlayerHaptics.Update();
         }
 
-
-
-        /*
-        [HarmonyPatch(typeof(PlayerView), "SetPlayerDeathVisuals", new Type[] { typeof(bool), typeof(bool) })]
-        public class bhaptics_PlayerDeath
+        public override void OnApplicationQuit()
         {
-            [HarmonyPostfix]
-            public static void Postfix(PlayerView __instance, bool isDead)
-            {
-                if (isDead) tactsuitVr.PlaybackHaptics("player_death");
-            }
+            tactsuitVr?.StopThreads();
         }
-
-        [HarmonyPatch(typeof(PlayerView), "ManagedUpdate", new Type[] {  })]
-        public class bhaptics_PlayerUpdate
-        {
-            [HarmonyPostfix]
-            public static void Postfix(PlayerView __instance)
-            {
-                if (__instance.prevHP < 0.3f * __instance.initialHP) tactsuitVr.StartHeartBeat();
-                else tactsuitVr.StopHeartBeat();
-            }
-        }
-
-        
-        [HarmonyPatch(typeof(MeleeWeaponView), "StartGrabLocalPlayer", new Type[] { typeof(bool), typeof(Transform) })]
-        public class bhaptics_MeleeGrab
-        {
-            [HarmonyPostfix]
-            public static void Postfix(MeleeWeaponView __instance, bool isRightHand)
-            {
-                if (isRightHand) isRightHanded = true;
-                else isRightHanded = false;
-            }
-        }
-        
-
-
-        [HarmonyPatch(typeof(MeleeWeaponView), "OnCollisionEnter", new Type[] { typeof(Collision) })]
-        public class bhaptics_MeleeCollision
-        {
-            [HarmonyPostfix]
-            public static void Postfix(MeleeWeaponView __instance, Collision collision)
-            {
-                if (collision.impactForceSum.magnitude < 0.1f) return;
-                if (isRightHanded) tactsuitVr.PlaybackHaptics("melee_r");
-                else tactsuitVr.PlaybackHaptics("melee_l");
-            }
-        }
-
-        [HarmonyPatch(typeof(Clearing), "OnUpgradeAcquired")]
-        public class bhaptics_ClearingUpgrade
-        {
-            [HarmonyPostfix]
-            public static void Postfix()
-            {
-                tactsuitVr.PlaybackHaptics("upgrade_l");
-                tactsuitVr.PlaybackHaptics("upgrade_r");
-            }
-        }
-
-        [HarmonyPatch(typeof(UpgradeAltar), "OnUpgradeAcquired")]
-        public class bhaptics_AltarUpgrade
-        {
-            [HarmonyPostfix]
-            public static void Postfix()
-            {
-                tactsuitVr.PlaybackHaptics("upgrade_l");
-                tactsuitVr.PlaybackHaptics("upgrade_r");
-            }
-        }
-
-        [HarmonyPatch(typeof(Bow), "TryShoot")]
-        public class bhaptics_ShootBow
-        {
-            [HarmonyPostfix]
-            public static void Postfix()
-            {
-                tactsuitVr.PlaybackHaptics("shoot_bow_l");
-            }
-        }
-
-
-        [HarmonyPatch(typeof(Player), "OnHit", new Type[] { typeof(int), typeof(float), typeof(StatusEffect.Type), typeof(StatusEffect.Type), typeof(GenerationalIndex), typeof(bool) })]
-        public class bhaptics_PlayerHit
-        {
-            [HarmonyPostfix]
-            public static void Postfix(int playerIndex, float hpDiff, StatusEffect.Type damageType, StatusEffect.Type statusEffect, GenerationalIndex hitterGI)
-            {
-                tactsuitVr.LOG("PlayerIndex: " + playerIndex.ToString());
-                tactsuitVr.LOG("DamageType: " + damageType.ToString());
-                tactsuitVr.PlaybackHaptics("impact");
-            }
-        }
-
-
-        /*
-        [HarmonyPatch(typeof(PlayerMagic), "TryInitiateMagic")]
-        public class bhaptics_CastMagic
-        {
-            [HarmonyPostfix]
-            public static void Postfix()
-            {
-                //tactsuitVr.PlaybackHaptics("cast_spell");
-            }
-        }
-        */
     }
 }
